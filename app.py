@@ -1,104 +1,178 @@
-# -*- coding: utf-8 -*-
 import streamlit as st
 import cv2
 import numpy as np
-from PIL import Image
-import os
 import re
-from datetime import datetime
+from datetime import datetime, date
+from pathlib import Path
 from ultralytics import YOLO
 import easyocr
 
-# ==========================
-# OCR Engine
-# ==========================
+# =====================================================
+# Utils
+# =====================================================
+AR2EN = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
+
+def normalize_digits(text):
+    return text.translate(AR2EN)
+
+def only_digits(text):
+    return re.sub(r'\D', '', text)
+
+def clean_arabic(text):
+    return re.sub(r'[^\u0600-\u06FF\s]', '', text).strip()
+
+def extract_date(text):
+    text = normalize_digits(text)
+    m = re.search(r'(19|20)\d{2}[\-/\. ]?(0[1-9]|1[0-2])[\-/\. ]?(0[1-9]|[12][0-9]|3[01])', text)
+    if not m:
+        return ''
+    s = m.group(0)
+    s = re.sub(r'\D', '', s)
+    try:
+        parsed = date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+        return parsed.strftime("%d/%m/%Y")
+    except ValueError:
+        return ''
+
+# =====================================================
+# OCR Engine (Field-aware)
+# =====================================================
 class ProductionOCR:
     def __init__(self):
         self.reader = easyocr.Reader(['ar', 'en'], gpu=False)
 
-    def extract(self, img_crop, field_type):
-        try:
-            gray = cv2.cvtColor(img_crop, cv2.COLOR_BGR2GRAY)
-            gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-
-            if field_type == 'id_number':
-                _, gray = cv2.threshold(
-                    gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-                )
-
-            results = self.reader.readtext(gray)
-            if not results:
-                return {'text': '', 'conf': 0.0}
-
-            texts = [res[1] for res in results]
-            confs = [res[2] for res in results]
-
-            full_text = " ".join(texts)
-            clean_text = self._clean(full_text, field_type)
-
-            return {
-                'text': clean_text,
-                'conf': float(np.mean(confs)),
-                'source': 'easyocr'
-            }
-        except Exception as e:
+    def extract(self, img, field):
+        if img is None or img.size == 0:
             return {'text': '', 'conf': 0.0}
 
-    def _clean(self, text, field_type):
-        if field_type == 'id_number':
-            digits = re.findall(r'\d+', text)
-            digits = ''.join(digits)
-            return digits[-14:] if len(digits) >= 14 else digits
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
 
-        text = re.sub(r'[^\u0600-\u06FF\s]', '', text)
-        return text.strip()
+        if field == 'id_number':
+            return self._id_ocr(gray)
+        if field == 'birth_date':
+            return self._date_ocr(gray)
+        if field == 'full_name':
+            return self._name_ocr(gray)
+        if field == 'address':
+            return self._address_ocr(gray)
+        if field == 'country':
+            return self._name_ocr(gray)
 
+        return {'text': '', 'conf': 0.0}
 
-# ==========================
+    # ---------------- ID NUMBER ----------------
+    def _id_ocr(self, gray):
+        """
+        Enhanced ID extraction using multi-thresholding and length validation.
+        """
+        # 1. Multi-Pass Preprocessing
+        # We try 3 different looks at the same ID area to see which one the OCR likes best
+        results_pool = []
+
+        # Pass A: High Contrast Bilateral (Preserves edges, removes noise)
+        pass_a = cv2.bilateralFilter(gray, 9, 75, 75)
+
+        # Pass B: Adaptive Thresholding (Good for uneven lighting/shadows)
+        pass_b = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 31, 10
+        )
+
+        # Pass C: Morphological Opening (Removes small "salt and pepper" noise)
+        kernel = np.ones((2,2), np.uint8)
+        pass_c = cv2.morphologyEx(gray, cv2.MORPH_OPEN, kernel)
+
+        variants = [gray, pass_a, pass_b, pass_c]
+
+        for v in variants:
+            # allowlist forces the OCR to ignore letters entirely
+            res = self.reader.readtext(v, allowlist='0123456789٠١٢٣٤٥٦٧٨٩', detail=1)
+            if not res:
+                continue
+
+            # Combine all fragments found in one image
+            text = "".join([normalize_digits(r[1]) for r in res])
+            digits_only = only_digits(text)
+
+            # Confidence score (average of all detected fragments)
+            avg_conf = np.mean([r[2] for r in res]) if res else 0
+
+            # Weighted Scoring: We prioritize detections that are exactly 14 digits
+            score = avg_conf
+            if len(digits_only) == 14:
+                score += 0.5  # Heavy boost for correct length
+            elif len(digits_only) > 14:
+                continue # Trim if redundant info caught
+
+            results_pool.append({'text': digits_only, 'score': score, 'conf': avg_conf})
+
+        # 2. Selection Logic (The "Voting" mechanism)
+        if not results_pool:
+            return {'text': '', 'conf': 0.0}
+
+        # Sort by the score (Confidence + Length Bonus)
+        best_match = max(results_pool, key=lambda x: x['score'])
+
+        return {'text': best_match['text'], 'conf': best_match['conf']}
+    # ---------------- DATE ----------------
+    def _date_ocr(self, gray):
+        res = self.reader.readtext(gray, detail=1)
+        text = ' '.join([r[1] for r in res if len(r) > 1])
+        date = extract_date(text)
+        confs = [r[2] for r in res if len(r) > 2]
+        conf = np.mean(confs) if confs else 0
+        return {'text': date, 'conf': conf}
+
+    # ---------------- NAME ----------------
+    def _name_ocr(self, gray):
+        res = self.reader.readtext(gray, paragraph=False, detail=1)
+        text = ' '.join([r[1] for r in res if len(r) > 1])
+        confs = [r[2] for r in res if len(r) > 2]
+        return {'text': clean_arabic(text), 'conf': np.mean(confs) if confs else 0}
+
+    # ---------------- ADDRESS ----------------
+    def _address_ocr(self, gray):
+        res = self.reader.readtext(gray, paragraph=False, detail=1)
+        text = ' '.join([r[1] for r in res if len(r) > 1])
+        confs = [r[2] for r in res if len(r) > 2]
+        return {'text': normalize_digits(clean_arabic(text)), 'conf': np.mean(confs) if confs else 0}
+
+# =====================================================
 # ID Logic
-# ==========================
+# =====================================================
 class IDLogic:
-    GOVS = {
-        '01': 'القاهرة', '02': 'الإسكندرية', '03': 'بورسعيد', '04': 'السويس',
-        '11': 'دمياط', '12': 'الدقهلية', '13': 'الشرقية', '14': 'القليوبية',
-        '15': 'كفر الشيخ', '16': 'الغربية', '17': 'المنوفية', '18': 'البحيرة',
-        '19': 'الإسماعاعيلية', '21': 'الجيزة', '22': 'بني سويف', '23': 'الفيوم',
-        '24': 'المنيا', '25': 'أسيوط', '26': 'سوهاج', '27': 'قنا',
-        '28': 'أسوان', '29': 'الأقصر', '31': 'البحر الأحمر',
-        '32': 'الوادي الجديد', '33': 'مطروح',
-        '34': 'شمال سيناء', '35': 'جنوب سيناء'
-    }
-
     @staticmethod
-    def parse(id_num):
-        id_num = re.sub(r'\D', '', id_num)
-        if len(id_num) != 14:
+    def parse(nid):
+        nid = only_digits(normalize_digits(nid))
+        if len(nid) != 14 or nid[0] not in ('2', '3'):
             return {'valid': False}
-
         try:
-            century = int(id_num[0])
-            year = (1900 if century == 2 else 2000) + int(id_num[1:3])
-            month = int(id_num[3:5])
-            day = int(id_num[5:7])
-            gov_code = id_num[7:9]
-            gender = 'ذكر' if int(id_num[12]) % 2 == 1 else 'أنثى'
-            age = datetime.now().year - year
-
+            century = int(nid[0])
+            year = (1900 if century == 2 else 2000) + int(nid[1:3])
+            month = int(nid[3:5])
+            day = int(nid[5:7])
+            gender = 'ذكر' if int(nid[12]) % 2 else 'أنثى'
+            birth = date(year, month, day)
+            today = date.today()
+            if birth > today:
+                return {'valid': False}
+            age = today.year - birth.year - (
+                (today.month, today.day) < (birth.month, birth.day)
+            )
             return {
                 'valid': True,
                 'birth_date': f"{day:02d}/{month:02d}/{year}",
                 'gender': gender,
                 'age': age,
-                'governorate': IDLogic.GOVS.get(gov_code, 'غير معروف'),
                 'country': 'مصري 🇪🇬'
             }
         except:
             return {'valid': False}
 
-
-# ==========================
+# =====================================================
 # Pipeline
-# ==========================
+# =====================================================
 class Pipeline:
     field_map = {
         0: 'address',
@@ -113,114 +187,110 @@ class Pipeline:
         self.model.to('cpu')
         self.ocr = ProductionOCR()
 
-    def process(self, img_path):
-        img = cv2.imread(img_path)
+    def process(self, img):
         if img is None:
-            return {'success': False, 'error': 'Image load failed'}
+            raise ValueError("Invalid image input")
 
-        results = self.model(img, device='cpu', conf=0.25, verbose=False)
+        draw_img = img.copy()  # 👈 نسخة للرسم
+
+        results = self.model(img, conf=0.25, device='cpu', verbose=False)
+
         fields = {}
 
         for r in results:
             for box in r.boxes:
-                cid = int(box.cls[0])
-                field = self.field_map.get(cid)
+                cls_idx = int(box.cls[0])
+                field = self.field_map.get(cls_idx)
                 if not field:
                     continue
 
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
-                pad = 15
-                crop = img[
-                    max(0, y1 - pad):min(img.shape[0], y2 + pad),
-                    max(0, x1 - pad):min(img.shape[1], x2 + pad)
-                ]
+                conf = float(box.conf[0])
 
-                ocr_res = self.ocr.extract(crop, field)
+                # 🔲 رسم البوكس
+                cv2.rectangle(draw_img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(
+                    draw_img,
+                    f"{field} {conf:.2f}",
+                    (x1, y1 - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2
+                )
 
+                crop = img[max(0,y1-10):y2+10, max(0,x1-10):x2+10]
+                if crop is None or crop.size == 0:
+                    continue
+
+                ocr = self.ocr.extract(crop, field)
                 fields[field] = {
-                    'text': ocr_res['text'],
-                    'confidence': min(float(box.conf[0]), ocr_res['conf']),
-                    'bbox': [x1, y1, x2, y2]
+                    'text': ocr['text'],
+                    'confidence': min(conf, ocr['conf'])
                 }
 
-        id_info = None
-        if 'id_number' in fields:
-            id_info = IDLogic.parse(fields['id_number']['text'])
+        id_logic = IDLogic.parse(fields['id_number']['text']) if 'id_number' in fields else None
 
-        return {
-            'success': True,
-            'fields': fields,
-            'id_logic': id_info
-        }
+        return fields, id_logic, img, draw_img
 
 
-# ==========================
-# Visualization
-# ==========================
-def draw_boxes(image, fields):
-    img = image.copy()
-    for k, v in fields.items():
-        if 'bbox' not in v:
-            continue
-        x1, y1, x2, y2 = v['bbox']
-        cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(
-            img, k, (x1, y1 - 8),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2
+# =====================================================
+# Streamlit
+# =====================================================
+MODEL_PATH = Path(__file__).resolve().parent / "best.pt"
+
+@st.cache_resource
+def load_pipeline():
+    return Pipeline(str(MODEL_PATH))
+
+
+def main():
+    st.set_page_config("Egyptian ID OCR", layout="wide")
+    st.title("🆔 Egyptian National ID OCR – Enhanced")
+
+    file = st.file_uploader("📤 ارفع صورة البطاقة", type=["jpg","png","jpeg"])
+
+    if file:
+        if file.size > 10 * 1024 * 1024:
+            st.error("Image exceeds the 10 MB limit.")
+            st.stop()
+
+        image = cv2.imdecode(
+            np.frombuffer(file.getvalue(), dtype=np.uint8),
+            cv2.IMREAD_COLOR
         )
-    return img
+
+        if image is None:
+            st.error("Invalid or unsupported image.")
+            st.stop()
+
+        if image.shape[0] * image.shape[1] > 20_000_000:
+            st.error("Image dimensions exceed the supported limit.")
+            st.stop()
+
+        pipe = load_pipeline()
+        fields, id_logic, original_img, boxed_img = pipe.process(image)
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.subheader("📸 Original Image")
+            st.image(cv2.cvtColor(original_img, cv2.COLOR_BGR2RGB), use_container_width=True)
+
+        with col2:
+            st.subheader("📦 Detection Result")
+            st.image(cv2.cvtColor(boxed_img, cv2.COLOR_BGR2RGB), use_container_width=True)
 
 
-# ==========================
-# Streamlit App
-# ==========================
-st.set_page_config(page_title="Egyptian ID OCR", layout="wide")
-st.title("🆔 OCR النظام القومي المصري")
 
-uploaded_file = st.file_uploader("📤 ارفع صورة البطاقة", type=["jpg", "jpeg", "png"])
+        for k, v in fields.items():
+            st.write(f"**{k}:** {v['text']} ({v['confidence']:.1%})")
 
-if uploaded_file:
-    img_path = f"temp_{uploaded_file.name}"
-    with open(img_path, "wb") as f:
-        f.write(uploaded_file.getbuffer())
+        if id_logic and id_logic['valid']:
+            st.info("تم تحليل بنية الرقم القومي؛ لم يتم التحقق من الهوية.")
+            for k, v in id_logic.items():
+                if k != 'valid':
+                    st.write(f"{k}: {v}")
 
-    MODEL_PATH = "/home/marno000onaaa/Desktop/OCR_IDS/OCR_System_for_National_ID_Cards-Egyptian-Kuwaiti-/OCR_System_for_National_ID_Cards-Egyptian-Kuwaiti-/models/best.pt"
 
-    pipe = Pipeline(MODEL_PATH)
-    result = pipe.process(img_path)
-
-    orig = cv2.imread(img_path)
-    orig_rgb = cv2.cvtColor(orig, cv2.COLOR_BGR2RGB)
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.image(orig_rgb, caption="الصورة الأصلية", use_column_width=True)
-
-    with col2:
-        boxed = draw_boxes(orig, result['fields'])
-        boxed_rgb = cv2.cvtColor(boxed, cv2.COLOR_BGR2RGB)
-        st.image(boxed_rgb, caption="YOLO Bounding Boxes", use_column_width=True)
-
-    st.subheader("📋 البيانات المستخرجة")
-
-    labels = {
-        'full_name': 'الاسم',
-        'id_number': 'الرقم القومي',
-        'birth_date': 'تاريخ الميلاد',
-        'address': 'العنوان'
-    }
-
-    for k, label in labels.items():
-        if k in result['fields']:
-            d = result['fields'][k]
-            st.write(f"**{label}:** {d['text']} (ثقة {d['confidence']:.1%})")
-
-    if result['id_logic'] and result['id_logic'].get('valid'):
-        info = result['id_logic']
-        st.subheader("🧠 معلومات مستخرجة من الرقم القومي")
-        st.write(f"الجنسية: {info['country']}")
-        st.write(f"تاريخ الميلاد: {info['birth_date']}")
-        st.write(f"العمر: {info['age']} سنة")
-        st.write(f"النوع: {info['gender']}")
-        st.write(f"المحافظة: {info['governorate']}")
+if __name__ == "__main__":
+    main()
