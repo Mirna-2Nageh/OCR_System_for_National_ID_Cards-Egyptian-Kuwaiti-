@@ -205,3 +205,25 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Local environments
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.env
+
+# Private document data
+dataset/
+datasets/
+uploads/
+temp_*
+runs/
+
+# Local document images
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tiff
